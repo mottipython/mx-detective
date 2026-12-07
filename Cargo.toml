@@ -34,7 +34,7 @@ eframe = { version = "0.34", default-features = false, features = ["default_font
 egui_backend_selector = { version = "0.0.2", default-features = false, features = ["glow"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 lto = true
