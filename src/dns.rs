@@ -1,5 +1,5 @@
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
@@ -432,8 +432,9 @@ impl DnsResolver {
     }
 
     /// Counts DNS-querying terms across the include/redirect tree, as RFC 7208 §4.6.4
-    /// requires; the 10-lookup limit applies to the whole evaluation.
-    fn spf_walk(&self, record: &str, depth: usize, seen: &mut HashSet<String>, stats: &mut SpfStats) {
+    /// requires; the 10-lookup limit applies to the whole evaluation (cycle-guarded per path).
+    fn spf_walk(&self, record: &str, depth: usize, stack: &mut Vec<String>, visits: &mut usize, stats: &mut SpfStats) {
+        const MAX_SPF_VISITS: usize = 64;
         if depth > 10 {
             stats.problems.push("include chain deeper than 10 levels".to_string());
             return;
@@ -461,17 +462,26 @@ impl DnsResolver {
                         continue;
                     }
                     let key = target.to_ascii_lowercase();
-                    if !seen.insert(key.clone()) {
-                        stats
-                            .problems
-                            .push(format!("'{}' is included more than once (loop or duplicate)", target));
+                    if stack.iter().any(|s| s == &key) {
+                        stats.problems.push(format!("'{}' forms an include loop", target));
                         continue;
                     }
+                    if *visits >= MAX_SPF_VISITS {
+                        stats.problems.push("include evaluation limit reached".to_string());
+                        continue;
+                    }
+                    *visits += 1;
                     match self.spf_records_at(&key) {
-                        Ok(recs) if recs.len() == 1 => self.spf_walk(&recs[0], depth + 1, seen, stats),
+                        Ok(recs) if recs.len() == 1 => {
+                            stack.push(key);
+                            self.spf_walk(&recs[0], depth + 1, stack, visits, stats);
+                            stack.pop();
+                        }
                         Ok(recs) if recs.is_empty() => {
                             stats.voids += 1;
-                            stats.broken_includes.push(target.clone());
+                            if !stats.broken_includes.contains(&target) {
+                                stats.broken_includes.push(target.clone());
+                            }
                         }
                         Ok(_) => stats
                             .problems
@@ -514,9 +524,9 @@ impl DnsResolver {
         report.spf_mechanisms = mechanisms.clone();
 
         let mut stats = SpfStats::default();
-        let mut seen = HashSet::new();
-        seen.insert(domain.to_string());
-        self.spf_walk(raw_spf, 0, &mut seen, &mut stats);
+        let mut stack = vec![domain.to_ascii_lowercase()];
+        let mut visits = 0;
+        self.spf_walk(raw_spf, 0, &mut stack, &mut visits, &mut stats);
         report.spf_lookup_count = stats.lookups;
         report.spf_void_lookups = stats.voids;
 
