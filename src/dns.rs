@@ -1,5 +1,5 @@
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
@@ -432,8 +432,9 @@ impl DnsResolver {
     }
 
     /// Counts DNS-querying terms across the include/redirect tree, as RFC 7208 §4.6.4
-    /// requires; the 10-lookup limit applies to the whole evaluation.
-    fn spf_walk(&self, record: &str, depth: usize, seen: &mut HashSet<String>, stats: &mut SpfStats) {
+    /// requires; the 10-lookup limit applies to the whole evaluation (cycle-guarded per path).
+    fn spf_walk(&self, record: &str, depth: usize, stack: &mut Vec<String>, visits: &mut usize, stats: &mut SpfStats) {
+        const MAX_SPF_VISITS: usize = 64;
         if depth > 10 {
             stats.problems.push("include chain deeper than 10 levels".to_string());
             return;
@@ -449,10 +450,10 @@ impl DnsResolver {
                     stats.has_ptr = true;
                 }
                 "include" | "redirect" => {
-                    stats.lookups += 1;
                     if name == "redirect" && has_all {
                         continue; // redirect is ignored when "all" is present
                     }
+                    stats.lookups += 1;
                     let Some(target) = arg else { continue };
                     if target.contains('%') {
                         stats
@@ -461,17 +462,26 @@ impl DnsResolver {
                         continue;
                     }
                     let key = target.to_ascii_lowercase();
-                    if !seen.insert(key.clone()) {
-                        stats
-                            .problems
-                            .push(format!("'{}' is included more than once (loop or duplicate)", target));
+                    if stack.iter().any(|s| s == &key) {
+                        stats.problems.push(format!("'{}' forms an include loop", target));
                         continue;
                     }
+                    if *visits >= MAX_SPF_VISITS {
+                        stats.problems.push("include evaluation limit reached".to_string());
+                        continue;
+                    }
+                    *visits += 1;
                     match self.spf_records_at(&key) {
-                        Ok(recs) if recs.len() == 1 => self.spf_walk(&recs[0], depth + 1, seen, stats),
+                        Ok(recs) if recs.len() == 1 => {
+                            stack.push(key);
+                            self.spf_walk(&recs[0], depth + 1, stack, visits, stats);
+                            stack.pop();
+                        }
                         Ok(recs) if recs.is_empty() => {
                             stats.voids += 1;
-                            stats.broken_includes.push(target.clone());
+                            if !stats.broken_includes.contains(&target) {
+                                stats.broken_includes.push(target.clone());
+                            }
                         }
                         Ok(_) => stats
                             .problems
@@ -514,9 +524,9 @@ impl DnsResolver {
         report.spf_mechanisms = mechanisms.clone();
 
         let mut stats = SpfStats::default();
-        let mut seen = HashSet::new();
-        seen.insert(domain.to_string());
-        self.spf_walk(raw_spf, 0, &mut seen, &mut stats);
+        let mut stack = vec![domain.to_ascii_lowercase()];
+        let mut visits = 0;
+        self.spf_walk(raw_spf, 0, &mut stack, &mut visits, &mut stats);
         report.spf_lookup_count = stats.lookups;
         report.spf_void_lookups = stats.voids;
 
@@ -573,7 +583,7 @@ impl DnsResolver {
         let has_redirect = mechanisms.iter().any(|m| Self::spf_term(m).0 == "redirect");
         if let Some(all_mech) = all_mech {
             report.spf_qualifier = Some(all_mech.clone());
-            match all_mech.as_str() {
+            match all_mech.to_ascii_lowercase().as_str() {
                 "-all" => checks.push(CheckItem::new(
                     "SPF_STRICT_ALL",
                     "SECURITY",
@@ -1365,4 +1375,49 @@ pub fn same_organization(a: &str, b: &str) -> bool {
     let a = a.trim_end_matches('.').to_ascii_lowercase();
     let b = b.trim_end_matches('.').to_ascii_lowercase();
     a == b || a.ends_with(&format!(".{}", b)) || b.ends_with(&format!(".{}", a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uppercase_spf_all_is_not_treated_as_pass_all() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = sock.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (n, peer) = sock.recv_from(&mut buf).unwrap();
+            let mut resp = buf[..n].to_vec();
+            resp[2] |= 0x80;
+            resp[7] = 1;
+            resp[11] = 0;
+            let q_end = 12 + DnsResolver::skip_name(&buf[..n], 12).unwrap() - 12 + 4;
+            resp.truncate(q_end);
+            let txt = b"v=spf1 redirect=_spf.example.net -ALL";
+            resp.extend_from_slice(&[0xC0, 0x0C]);
+            resp.extend_from_slice(&DNS_TYPE_TXT.to_be_bytes());
+            resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x3C]);
+            resp.extend_from_slice(&((1 + txt.len()) as u16).to_be_bytes());
+            resp.push(txt.len() as u8);
+            resp.extend_from_slice(txt);
+            sock.send_to(&resp, peer).unwrap();
+        });
+
+        let resolver = DnsResolver::with_nameservers(vec![addr], Duration::from_secs(2));
+        let mut report = DnsReport::default();
+        let mut checks = Vec::new();
+        resolver.check_spf("example.com", &mut report, &mut checks);
+        handle.join().unwrap();
+
+        assert!(
+            checks.iter().any(|c| c.check_id == "SPF_STRICT_ALL"),
+            "expected SPF_STRICT_ALL for -ALL, got: {:?}",
+            checks.iter().map(|c| &c.check_id).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            report.spf_lookup_count, 0,
+            "ignored redirect with all must not count as lookup"
+        );
+    }
 }

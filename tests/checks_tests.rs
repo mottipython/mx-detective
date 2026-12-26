@@ -276,3 +276,76 @@ fn a_saved_json_result_loads_as_a_baseline() {
     assert!(DiagnosticReporter::to_json_with_diff(&new, &diff).contains("\"diff\""));
     assert!(parse_baseline("{\"not\": \"a result\"}").is_err());
 }
+
+fn serve_txt_zone(zone: Vec<(&'static str, &'static str)>) -> std::net::SocketAddr {
+    use std::net::UdpSocket;
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    std::thread::spawn(move || loop {
+        let mut buf = [0u8; 1500];
+        let Ok((n, peer)) = sock.recv_from(&mut buf) else {
+            return;
+        };
+        let (mut i, mut name) = (12usize, Vec::new());
+        while i < n && buf[i] != 0 {
+            let l = buf[i] as usize;
+            if i + 1 + l > n {
+                return;
+            }
+            name.push(String::from_utf8_lossy(&buf[i + 1..i + 1 + l]).to_ascii_lowercase());
+            i += l + 1;
+        }
+        let qend = i + 5;
+        if qend > n {
+            continue;
+        }
+        let qtype = u16::from_be_bytes([buf[i + 1], buf[i + 2]]);
+        let mut r = buf[..qend].to_vec();
+        r[2] |= 0x80;
+        r[6..12].fill(0);
+        let name = name.join(".");
+        if qtype == 16 {
+            for (_, t) in zone.iter().filter(|(z, _)| *z == name) {
+                r[7] += 1;
+                r.extend_from_slice(&[0xC0, 0x0C, 0, 16, 0, 1, 0, 0, 0, 60]);
+                r.extend_from_slice(&((t.len() + 1) as u16).to_be_bytes());
+                r.push(t.len() as u8);
+                r.extend_from_slice(t.as_bytes());
+            }
+        }
+        let _ = sock.send_to(&r, peer);
+    });
+    addr
+}
+
+#[test]
+fn spf_diamond_include_is_counted_on_each_branch_and_cycles_stop() {
+    use mx_detective::dns::DnsResolver;
+    use std::time::Duration;
+
+    let diamond_ns = serve_txt_zone(vec![
+        ("example.com", "v=spf1 include:a.example include:b.example -all"),
+        ("a.example", "v=spf1 include:c.example ?all"),
+        ("b.example", "v=spf1 include:c.example ?all"),
+        (
+            "c.example",
+            "v=spf1 a:1.example a:2.example a:3.example a:4.example ?all",
+        ),
+    ]);
+    let res = DnsResolver::with_nameservers(vec![diamond_ns], Duration::from_secs(2));
+    let (rep, checks) = res.resolve_all("example.com", None);
+    assert_eq!(rep.spf_lookup_count, 12);
+    assert!(checks.iter().any(|c| c.check_id == "SPF_LOOKUP_LIMIT_EXCEEDED"));
+    assert!(!checks.iter().any(|c| c.check_id == "SPF_TREE_PROBLEMS"));
+
+    let loop_ns = serve_txt_zone(vec![
+        ("example.com", "v=spf1 include:a.example -all"),
+        ("a.example", "v=spf1 include:b.example ?all"),
+        ("b.example", "v=spf1 include:a.example ?all"),
+    ]);
+    let loop_res = DnsResolver::with_nameservers(vec![loop_ns], Duration::from_secs(2));
+    let (_, loop_checks) = loop_res.resolve_all("example.com", None);
+    assert!(loop_checks
+        .iter()
+        .any(|c| c.check_id == "SPF_TREE_PROBLEMS" && c.message.contains("loop")));
+}

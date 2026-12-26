@@ -130,22 +130,9 @@ impl MxDetectiveApp {
             .map(|h| std::path::PathBuf::from(h).join("Downloads"))
             .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
 
-        let _ = std::fs::create_dir_all(&downloads_dir);
-        let domain = &res.domain;
-
-        let html_path = downloads_dir.join(format!("{}-report.html", domain));
-        let md_path = downloads_dir.join(format!("{}-report.md", domain));
-        let csv_path = downloads_dir.join(format!("{}-report.csv", domain));
-        let json_path = downloads_dir.join(format!("{}-report.json", domain));
-        let txt_path = downloads_dir.join(format!("{}-report.txt", domain));
-
-        let _ = std::fs::write(&html_path, DiagnosticReporter::to_html(res));
-        let _ = std::fs::write(&md_path, DiagnosticReporter::to_markdown(res));
-        let _ = std::fs::write(&csv_path, DiagnosticReporter::to_csv(res));
-        let _ = std::fs::write(&json_path, DiagnosticReporter::to_json(res));
-        let _ = std::fs::write(&txt_path, DiagnosticReporter::to_text(res));
-
-        let _ = self.tx_export.send(Ok(html_path.to_string_lossy().to_string()));
+        let _ = self
+            .tx_export
+            .send(write_quick_exports(&downloads_dir, res, self.diff.as_ref()));
     }
 
     fn render_export_menu(&self, ui: &mut egui::Ui, res: &DiagnosticResult) {
@@ -224,6 +211,9 @@ impl MxDetectiveApp {
     }
 
     fn run_diagnostic(&mut self) {
+        if self.is_running {
+            return;
+        }
         if self.domain_input.trim().is_empty() {
             self.status_text = "Please enter a valid domain name.".to_string();
             return;
@@ -1240,5 +1230,53 @@ pub fn launch_gui(initial_domain: Option<String>) -> Result<(), Box<dyn std::err
         egui_backend_selector::run_app("mx-detective", config, move |_ctx, _storage| {
             MxDetectiveApp::new(initial_domain.clone())
         })
+    }
+}
+
+fn write_quick_exports(
+    downloads_dir: &std::path::Path,
+    res: &DiagnosticResult,
+    diff: Option<&Diff>,
+) -> Result<String, String> {
+    std::fs::create_dir_all(downloads_dir).map_err(|e| format!("Could not create Downloads folder: {}", e))?;
+    let domain: String = res
+        .domain
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let domain = if domain.is_empty() { "report" } else { domain.as_str() };
+
+    let html_path = downloads_dir.join(format!("{}-report.html", domain));
+    for ext in ["html", "md", "csv", "json", "txt"] {
+        let path = downloads_dir.join(format!("{}-report.{}", domain, ext));
+        let content = DiagnosticReporter::render(ext, res, diff);
+        std::fs::write(&path, content).map_err(|e| format!("Could not write {}: {}", path.display(), e))?;
+    }
+
+    Ok(html_path.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_export_reports_write_errors() {
+        let dir = std::env::temp_dir().join(format!("mxd-export-err-{}", std::process::id()));
+        std::fs::write(&dir, b"not a directory").unwrap();
+        let res = DiagnosticResult::new("example.com".into(), None);
+        let out = write_quick_exports(&dir, &res, None);
+        let _ = std::fs::remove_file(&dir);
+        assert!(
+            out.is_err(),
+            "expected error when export target is not a directory, got: {:?}",
+            out
+        );
     }
 }

@@ -708,9 +708,12 @@ impl SmtpProber {
                 report.smtputf8_supported = true;
             }
 
-            if cap.starts_with("AUTH") {
-                let parts: Vec<&str> = cap.split_whitespace().skip(1).collect();
-                for &p in &parts {
+            if cap == "AUTH" || cap.starts_with("AUTH ") || cap.starts_with("AUTH=") {
+                let rest = cap
+                    .strip_prefix("AUTH=")
+                    .or_else(|| cap.strip_prefix("AUTH "))
+                    .unwrap_or("");
+                for p in rest.split_whitespace() {
                     let p_str = p.to_string();
                     if !report.auth_mechanisms.contains(&p_str) {
                         report.auth_mechanisms.push(p_str);
@@ -1067,5 +1070,24 @@ impl SmtpProber {
             timestamp: Utc::now().format("%H:%M:%S%.3f").to_string(),
             text: text.to_string(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ehlo_auth_equals_syntax_records_all_mechanisms() {
+        let prober = SmtpProber::new(Duration::from_secs(1));
+        let mut report = SmtpReport::default();
+        let mut checks = Vec::new();
+        let lines = vec![
+            "250-mx.example.com".to_string(),
+            "250-AUTH=PLAIN LOGIN".to_string(),
+            "250 SIZE 10485760".to_string(),
+        ];
+        prober.parse_ehlo_extensions(&lines, &mut report, &mut checks, false);
+        assert_eq!(report.auth_mechanisms, vec!["PLAIN", "LOGIN"]);
     }
 }
